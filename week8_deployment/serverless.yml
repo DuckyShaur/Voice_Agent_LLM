@@ -1,0 +1,195 @@
+service: voice-scheduling-agent
+
+provider:
+  name: aws
+  runtime: python3.11
+  region: us-east-1
+  stage: ${opt:stage, 'dev'}
+  
+  environment:
+    LEX_BOT_ID: ${env:LEX_BOT_ID}
+    LEX_BOT_ALIAS_ID: ${env:LEX_BOT_ALIAS_ID}
+    LEX_LOCALE_ID: en_US
+    S3_BUCKET: voice-agent-audio-${self:provider.stage}
+    DYNAMODB_TABLE: appointments-${self:provider.stage}
+  
+  iam:
+    role:
+      statements:
+        # Lex permissions
+        - Effect: Allow
+          Action:
+            - lex:RecognizeText
+            - lex:RecognizeUtterance
+          Resource: "*"
+        
+        # Polly permissions
+        - Effect: Allow
+          Action:
+            - polly:SynthesizeSpeech
+          Resource: "*"
+        
+        # S3 permissions
+        - Effect: Allow
+          Action:
+            - s3:PutObject
+            - s3:GetObject
+            - s3:DeleteObject
+          Resource:
+            - "arn:aws:s3:::${self:provider.environment.S3_BUCKET}/*"
+        
+        # DynamoDB permissions
+        - Effect: Allow
+          Action:
+            - dynamodb:Query
+            - dynamodb:GetItem
+            - dynamodb:PutItem
+            - dynamodb:UpdateItem
+            - dynamodb:DeleteItem
+          Resource:
+            - "arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.DYNAMODB_TABLE}"
+        
+        # CloudWatch Logs
+        - Effect: Allow
+          Action:
+            - logs:CreateLogGroup
+            - logs:CreateLogStream
+            - logs:PutLogEvents
+          Resource: "*"
+
+functions:
+  voiceAgent:
+    handler: lambda_function.lambda_handler
+    timeout: 30
+    memorySize: 512
+    events:
+      # API Gateway endpoint
+      - http:
+          path: /agent
+          method: post
+          cors: true
+      
+      # EventBridge schedule (for maintenance)
+      - schedule:
+          rate: rate(1 day)
+          enabled: false
+    
+    layers:
+      - arn:aws:lambda:us-east-1:123456789:layer:python-deps:1
+
+  # Webhook for Lex fulfillment
+  lexFulfillment:
+    handler: lex_fulfillment.handler
+    timeout: 10
+    events:
+      - http:
+          path: /lex/fulfillment
+          method: post
+
+resources:
+  Resources:
+    # S3 Bucket for audio files
+    AudioBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:provider.environment.S3_BUCKET}
+        CorsConfiguration:
+          CorsRules:
+            - AllowedOrigins:
+                - "*"
+              AllowedMethods:
+                - GET
+                - PUT
+                - POST
+              AllowedHeaders:
+                - "*"
+        LifecycleConfiguration:
+          Rules:
+            - Id: DeleteOldAudio
+              Status: Enabled
+              ExpirationInDays: 7
+    
+    # DynamoDB Table for appointments
+    AppointmentsTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.DYNAMODB_TABLE}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: userId
+            AttributeType: S
+          - AttributeName: appointmentId
+            AttributeType: S
+          - AttributeName: appointmentDate
+            AttributeType: S
+        KeySchema:
+          - AttributeName: userId
+            KeyType: HASH
+          - AttributeName: appointmentId
+            KeyType: RANGE
+        GlobalSecondaryIndexes:
+          - IndexName: DateIndex
+            KeySchema:
+              - AttributeName: userId
+                KeyType: HASH
+              - AttributeName: appointmentDate
+                KeyType: RANGE
+            Projection:
+              ProjectionType: ALL
+        TimeToLiveSpecification:
+          Enabled: true
+          AttributeName: ttl
+    
+    # CloudWatch Log Group
+    VoiceAgentLogGroup:
+      Type: AWS::Logs::LogGroup
+      Properties:
+        LogGroupName: /aws/lambda/${self:service}-${self:provider.stage}-voiceAgent
+        RetentionInDays: 14
+
+plugins:
+  - serverless-python-requirements
+  - serverless-offline
+
+custom:
+  pythonRequirements:
+    dockerizePip: true
+    layer: true
+  
+  serverless-offline:
+    httpPort: 3000
+
+# Package configuration
+package:
+  individually: true
+  exclude:
+    - node_modules/**
+    - venv/**
+    - .git/**
+    - .pytest_cache/**
+    - tests/**
+    - "*.md"
+    - .env
+  include:
+    - lambda_function.py
+    - lex_integration.py
+    - polly_service.py
+
+# Outputs
+outputs:
+  ApiGatewayUrl:
+    Description: "API Gateway endpoint URL"
+    Value:
+      Fn::Join:
+        - ""
+        - - "https://"
+          - Ref: ApiGatewayRestApi
+          - ".execute-api.${self:provider.region}.amazonaws.com/${self:provider.stage}"
+  
+  S3BucketName:
+    Description: "S3 Bucket for audio files"
+    Value: ${self:provider.environment.S3_BUCKET}
+  
+  DynamoDBTableName:
+    Description: "DynamoDB Table for appointments"
+    Value: ${self:provider.environment.DYNAMODB_TABLE}
